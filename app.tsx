@@ -8,9 +8,10 @@
 // - The plugin's Settings page has themes, particle/glow sliders, effect
 //   toggles, lifetime stats, and achievements.
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import type { ComponentType, CSSProperties, ReactNode } from "react";
 import {
   definePluginApp,
+  experimental_usePluginId,
   experimental_useSidebarThreads,
   useBbContext,
   useRealtime,
@@ -18,6 +19,7 @@ import {
 } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { RadioCardGroup } from "@/components/radio-card-group";
 import { cn } from "@/lib/utils";
 import {
   mountPowerEngine,
@@ -63,6 +65,21 @@ import type { rpcContract } from "./server";
 const SETTINGS_CHANGED_CHANNEL = "settings-changed";
 /** Identifies this window's saves so it ignores its own change signals. */
 const CLIENT_ID = Math.random().toString(36).slice(2, 12);
+
+/**
+ * Initialises the store from a UI slot, so storage keys never depend on the
+ * content script mounting first. Runs during render, not in an effect: child
+ * effects (AchievementObserver records on mount) run before a parent's.
+ * `initPowerStore` is idempotent and defers subscriber notifications.
+ */
+function withPowerStore<P extends object>(Component: ComponentType<P>): ComponentType<P> {
+  function PowerStoreScope(props: P) {
+    initPowerStore(experimental_usePluginId());
+    return <Component {...props} />;
+  }
+  PowerStoreScope.displayName = `withPowerStore(${Component.displayName ?? Component.name})`;
+  return PowerStoreScope;
+}
 
 function usePowerSettings(): PowerSettings {
   return useSyncExternalStore(subscribePowerSettings, getPowerSettings);
@@ -228,6 +245,72 @@ function ReduceMotion({ settings }: { settings: PowerSettings }) {
   );
 }
 
+/** The Intensity and Theme pickers; exported for the keyboard fixture (#48). */
+export function SettingsPickers() {
+  const settings = usePowerSettings();
+  return (
+    <>
+      <div>
+        <div className="mb-2 text-sm font-medium">Intensity</div>
+        <RadioCardGroup
+          label="Intensity"
+          className="grid grid-cols-3 gap-2"
+          value={settings.intensity}
+          onChange={(intensity) => updatePowerSettings({ intensity })}
+          options={INTENSITY_OPTIONS.map((option) => ({
+            id: option.id,
+            content: (
+              <>
+                <div className="text-sm font-semibold">{option.label}</div>
+                <div className="mt-0.5 text-xs text-muted-foreground">
+                  {option.hint}
+                </div>
+              </>
+            ),
+          }))}
+        />
+      </div>
+
+      <div>
+        <div className="mb-2 text-sm font-medium">Theme</div>
+        <RadioCardGroup
+          label="Theme"
+          className="grid grid-cols-2 gap-2 sm:grid-cols-3"
+          value={settings.theme}
+          onChange={(theme) => updatePowerSettings({ theme })}
+          options={THEME_IDS.map((id) => {
+            const theme = THEMES[id];
+            return {
+              id,
+              content: (
+                <>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold">
+                      {theme.emoji} {theme.name}
+                    </span>
+                    <span className="flex" aria-hidden>
+                      {theme.swatch.map((color) => (
+                        <span
+                          key={color}
+                          className="-ml-1 size-3 rounded-full ring-1 ring-background"
+                          style={{ background: color }}
+                        />
+                      ))}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-xs text-muted-foreground">
+                    {theme.description}
+                  </div>
+                </>
+              ),
+            };
+          })}
+        />
+      </div>
+    </>
+  );
+}
+
 function SettingsSection() {
   const settings = usePowerSettings();
   return (
@@ -251,82 +334,7 @@ function SettingsSection() {
         </Button>
       </div>
 
-      <div>
-        <div className="mb-2 text-sm font-medium">Intensity</div>
-        <div
-          className="grid grid-cols-3 gap-2"
-          role="radiogroup"
-          aria-label="Intensity"
-        >
-          {INTENSITY_OPTIONS.map((option) => (
-            <button
-              key={option.id}
-              type="button"
-              role="radio"
-              aria-checked={settings.intensity === option.id}
-              onClick={() => updatePowerSettings({ intensity: option.id })}
-              className={cn(
-                "rounded-lg border p-3 text-left transition-colors",
-                settings.intensity === option.id
-                  ? "border-foreground bg-state-active"
-                  : "border-border hover:bg-state-hover",
-              )}
-            >
-              <div className="text-sm font-semibold">{option.label}</div>
-              <div className="mt-0.5 text-xs text-muted-foreground">
-                {option.hint}
-              </div>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div>
-        <div className="mb-2 text-sm font-medium">Theme</div>
-        <div
-          className="grid grid-cols-2 gap-2 sm:grid-cols-3"
-          role="radiogroup"
-          aria-label="Theme"
-        >
-          {THEME_IDS.map((id) => {
-            const theme = THEMES[id];
-            const selected = settings.theme === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => updatePowerSettings({ theme: id })}
-                className={cn(
-                  "rounded-lg border p-3 text-left transition-colors",
-                  selected
-                    ? "border-foreground bg-state-active"
-                    : "border-border hover:bg-state-hover",
-                )}
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold">
-                    {theme.emoji} {theme.name}
-                  </span>
-                  <span className="flex" aria-hidden>
-                    {theme.swatch.map((color) => (
-                      <span
-                        key={color}
-                        className="-ml-1 size-3 rounded-full ring-1 ring-background"
-                        style={{ background: color }}
-                      />
-                    ))}
-                  </span>
-                </div>
-                <div className="mt-1 text-xs text-muted-foreground">
-                  {theme.description}
-                </div>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      <SettingsPickers />
 
       <div className="grid gap-4 sm:grid-cols-2">
         <Slider
@@ -882,21 +890,21 @@ export default definePluginApp((app) => {
 
   app.slots.experimental_appOverlay({
     id: "settings-sync",
-    component: SettingsSyncer,
+    component: withPowerStore(SettingsSyncer),
   });
   app.slots.experimental_appOverlay({
     id: "agent-watcher",
-    component: AgentWatcher,
+    component: withPowerStore(AgentWatcher),
   });
   app.slots.experimental_appOverlay({
     id: "achievement-observer",
-    component: AchievementObserver,
+    component: withPowerStore(AchievementObserver),
   });
   app.composer.customize({
     id: "achievement-input",
     scopes: ["thread", "new-thread"],
     banners: [
-      { id: "observer", chrome: "bare", component: AchievementComposer },
+      { id: "observer", chrome: "bare", component: withPowerStore(AchievementComposer) },
     ],
   });
   app.slots.navPanel({
@@ -904,13 +912,13 @@ export default definePluginApp((app) => {
     path: "achievements",
     title: "Power Mode achievements",
     icon: "Zap",
-    component: StatsAndAchievements,
+    component: withPowerStore(StatsAndAchievements),
   });
 
   app.slots.settingsSection({
     id: "power",
     title: "Power Mode",
     description: "Particles, shake, combos, and lightning while you type.",
-    component: SettingsSection,
+    component: withPowerStore(SettingsSection),
   });
 });

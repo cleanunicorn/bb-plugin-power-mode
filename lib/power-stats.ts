@@ -9,18 +9,33 @@
 // the local delta (`stats - synced`) into whatever is there. A reset writes a
 // new random `epoch`; a window that sees a different epoch drops its pending
 // delta and adopts storage, so a stale window cannot bring back old stats.
+//
+// The storage key needs the plugin id, which only exists once `initPowerStore`
+// ran. Before that the module never reads, writes, locks or listens to storage:
+// activity accumulates in memory against an empty baseline, and unlock checks
+// wait. Init re-baselines synchronously from the real key (stored document
+// plus the pre-init delta), then notifies, checks unlocks and saves in a
+// microtask, so it is safe when init runs during a React render.
 
 import {
   CATALOG,
   RULES,
   createCollection,
   reduceCollection,
+  checkDragons,
   parseCollection,
+  pruneThreads,
   type SavedCollection,
   type AchievementEvent,
   type Category,
 } from "./achievement-rules";
-import { THEME_IDS, powerStorageKey, type ThemeId } from "./power-store";
+import {
+  THEME_IDS,
+  isPowerStoreInitialized,
+  onPowerStoreInit,
+  powerStorageKey,
+  type ThemeId,
+} from "./power-store";
 
 export interface PowerStats {
   collection: SavedCollection;
@@ -312,11 +327,18 @@ export function mergeStats(stored: PowerStats, local: PowerStats, synced: PowerS
   for (const k of ["windows", "revisions", "replies", "landings"] as const)
     saved[k] = a[k] + Math.max(0, b[k] - c[k]);
   saved.best = Math.max(a.best, b.best);
-  for (const k of ["biomes", "threads"] as const) {
-    saved[k] = { ...a[k] };
-    for (const [id, count] of Object.entries(b[k]))
-      saved[k][id] = Math.min(k === "biomes" ? RULES.biome : RULES.longThread,
-        (a[k][id] ?? 0) + Math.max(0, count - (c[k][id] ?? 0)));
+  saved.biomes = { ...a.biomes };
+  for (const [id, count] of Object.entries(b.biomes))
+    saved.biomes[id] = Math.min(RULES.biome, (a.biomes[id] ?? 0) + Math.max(0, count - (c.biomes[id] ?? 0)));
+  // Thread keys are ordered by recency: only threads with new replies move to
+  // the end, and threads with no new replies are never re-added.
+  saved.threads = { ...a.threads };
+  for (const [id, count] of Object.entries(b.threads)) {
+    const delta = count - (c.threads[id] ?? 0);
+    if (delta <= 0) continue;
+    const next = Math.min(RULES.longThread, (a.threads[id] ?? 0) + delta);
+    delete saved.threads[id];
+    saved.threads[id] = next;
   }
   for (const k of ["lanterns", "jackets"] as const)
     saved[k] = THEME_IDS.filter(t => a[k].includes(t) || b[k].includes(t));
@@ -324,6 +346,7 @@ export function mergeStats(stored: PowerStats, local: PowerStats, synced: PowerS
     saved[k] = b[k] !== c[k] ? b[k] : a[k];
   for (const id of Object.keys(unlocked))
     if (CATALOG.some(a => a.id === id)) saved.unlocked[id] = unlocked[id];
+  saved.threads = pruneThreads(saved.threads, saved.unlocked);
   out.collection = saved;
   return out;
 }
@@ -347,6 +370,13 @@ export const ACHIEVEMENTS: Achievement[] = [
   })),
   ...CATALOG.map((a) => ({ ...a, check: () => false })),
 ];
+/**
+ * Ids of every unlocked hidden achievement, from both lists. The one definition
+ * of "hidden achievement" shared by Secret Cartographer and Here Be Dragons.
+ */
+export function hiddenUnlockedIds(unlocked: Record<string, number>): string[] {
+  return ACHIEVEMENTS.filter((a) => a.hidden && unlocked[a.id]).map((a) => a.id);
+}
 let collection = createCollection();
 export function getCollection() {
   ensureLoaded();
@@ -364,7 +394,11 @@ export function recordAchievementEvent(event: Omit<AchievementEvent, "seq">) {
   ensureLoaded();
   const beforeWindows = collection.saved.windows;
   const beforeSession = collection.session;
-  const earned = reduceCollection(collection, { ...event, seq: ++eventSeq });
+  const earned = reduceCollection(
+    collection,
+    { ...event, seq: ++eventSeq },
+    hiddenUnlockedIds(stats.unlocked),
+  );
   if (
     event.type === "tick" &&
     !earned.length &&
@@ -496,32 +530,78 @@ function notify() {
   for (const l of listeners) l();
 }
 
-function ensureLoaded() {
-  if (loaded) return;
-  loaded = true;
-  const doc = readDoc(); // never written back here: only a later flush writes
-  stats = doc.stats;
-  synced = structuredClone(doc.stats);
-  epoch = doc.epoch;
-  storedPresent = doc.present;
+/** Storage is only touched once the plugin id (and so the key) is known. */
+const keyKnown = isPowerStoreInitialized;
+
+function watchStorage() {
   try {
     window.addEventListener("storage", onStorage);
     window.addEventListener("pagehide", flushPowerStatsSync);
   } catch {
     // no window: best-effort
   }
+}
+
+/** Point `collection.saved` at `stats.collection`, adding the catalog unlocks. */
+function adoptSavedCollection() {
   const storedPin = stats.collection.pin;
-  collection = createCollection(stats.collection);
+  collection.saved = parseCollection(stats.collection);
   collection.saved.pin = storedPin;
   for (const a of CATALOG)
     if (stats.unlocked[a.id])
       collection.saved.unlocked[a.id] = stats.unlocked[a.id];
+  collection.saved.threads = pruneThreads(collection.saved.threads, collection.saved.unlocked);
   stats = {
     ...stats,
     collection: collection.saved,
     unlocked: { ...stats.unlocked, ...collection.saved.unlocked },
   };
 }
+
+function ensureLoaded() {
+  if (loaded) return;
+  loaded = true;
+  if (!keyKnown()) {
+    // Memory only until init re-baselines from the real key.
+    stats = EMPTY_STATS;
+    synced = structuredClone(EMPTY_STATS);
+    collection = createCollection();
+    adoptSavedCollection();
+    return;
+  }
+  const doc = readDoc(); // never written back here: only a later flush writes
+  stats = doc.stats;
+  synced = structuredClone(doc.stats);
+  epoch = doc.epoch;
+  storedPresent = doc.present;
+  watchStorage();
+  collection = createCollection();
+  adoptSavedCollection();
+}
+
+/**
+ * Runs inside `initPowerStore` when stats were used before the key was known:
+ * merge the pre-init activity into the stored document and adopt it as the
+ * baseline. No reset listeners fire; the observer session is kept.
+ */
+function rebaselineAtInit() {
+  if (!loaded) return; // nothing used yet: the first read loads the real key
+  const doc = readDoc();
+  storedPresent = doc.present;
+  if (!pendingReset) {
+    stats = mergeStats(doc.stats, stats, synced);
+    synced = structuredClone(doc.stats);
+    epoch = doc.epoch;
+    adoptSavedCollection();
+  }
+  watchStorage();
+  queueMicrotask(() => {
+    notify();
+    checkAchievements();
+    if (dirty || pendingReset || !same(stats, synced)) scheduleSave();
+  });
+}
+onPowerStoreInit(rebaselineAtInit);
 
 /**
  * Unlock achievements the current stats satisfy. Ids already in `storedUnlocked`
@@ -551,6 +631,7 @@ function claimUnlocks(storedUnlocked: Record<string, number>, defer = false, eve
 function flushNow() {
   saveTimer = 0;
   ensureLoaded();
+  if (!keyKnown()) return;
   const stored = readDoc();
   let base = stored.stats;
   let out: PowerStats;
@@ -610,6 +691,7 @@ function flushNow() {
 
 /** Flush under a cross-window lock when possible, else synchronously. */
 function requestFlush(): Promise<void> {
+  if (!keyKnown()) return Promise.resolve(); // init saves whatever is pending
   const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
   if (!locks) {
     flushNow();
@@ -632,6 +714,7 @@ function requestFlush(): Promise<void> {
 
 function scheduleSave() {
   dirty = true;
+  if (!keyKnown()) return; // init schedules the save once the key is known
   if (!saveTimer) saveTimer = window.setTimeout(() => {
     saveTimer = 0;
     void requestFlush();
@@ -668,11 +751,23 @@ function onStorage(e: StorageEvent) {
 
 function checkAchievements(event: StatsEvent = {}) {
   // Cheap in-memory pre-check: typing must not touch storage unless something unlocks.
+  // Before init, stored unlocks are unknown: wait, so they are not toasted again.
+  if (!keyKnown()) return;
   const ctx = { hour: new Date().getHours(), typed: event.typed === true };
   if (!ACHIEVEMENTS.some((a) => !stats.unlocked[a.id] && a.check(stats, ctx))) return;
   const stored = pendingReset ? { stats: EMPTY_STATS, epoch } : readDoc();
   const prior = stored.epoch === epoch ? stored.stats.unlocked : {};
   if (claimUnlocks(prior, true, event)) {
+    // A stats-driven hidden unlock (Doomsday Device) can complete Here Be Dragons.
+    const dragons = checkDragons(collection, Date.now(), hiddenUnlockedIds(stats.unlocked));
+    if (dragons.length) {
+      stats = {
+        ...stats,
+        collection: collection.saved,
+        unlocked: { ...stats.unlocked, ...collection.saved.unlocked },
+      };
+      for (const id of dragons) pendingToasts.push(ACHIEVEMENTS.find((a) => a.id === id)!);
+    }
     notify(); // unlocks show in settings immediately
     void requestFlush();
   }
@@ -720,7 +815,7 @@ export function flushPowerStats(): Promise<void> {
  * granted, so this reads, merges and writes synchronously without the lock.
  */
 export function flushPowerStatsSync() {
-  if (!loaded) return;
+  if (!loaded || !keyKnown()) return;
   if (saveTimer) window.clearTimeout(saveTimer);
   saveTimer = 0;
   if (dirty || pendingReset || pendingClear) flushNow();
