@@ -3,8 +3,10 @@ import { installWindow } from "./window-stub";
 
 const STATS_KEY = "bb-plugin-power-mode:power-mode:stats";
 
+/** Fresh modules with the store initialised, as the content script does. */
 async function freshStats() {
   vi.resetModules();
+  (await import("../../lib/power-store")).initPowerStore("bb-plugin-power-mode");
   return import("../../lib/power-stats");
 }
 
@@ -198,7 +200,85 @@ describe("power-stats", () => {
     expect(base.collection.replies).toBe(2);
     expect(mergeStats(merged, merged, merged)).toEqual(merged);
   });
+  it("does not bring back a cleared thread map from a stale window", async () => {
+    const { mergeStats, EMPTY_STATS } = await freshStats();
+    const base = structuredClone(EMPTY_STATS);
+    base.collection.threads = { a: 3, b: 2, c: 1 };
+    const local = structuredClone(base), stored = structuredClone(base);
+    stored.collection.threads = {};
+    stored.collection.unlocked = { "mission-control": 1, "long-thread": 2 };
+    expect(mergeStats(stored, local, base).collection.threads).toEqual({});
+    // The local window unlocks the second badge: the union clears the map too.
+    const half = structuredClone(base);
+    half.collection.unlocked = { "mission-control": 1 };
+    const done = structuredClone(half);
+    done.unlocked["long-thread"] = done.collection.unlocked["long-thread"] = 5;
+    done.collection.threads.a = 10;
+    expect(mergeStats(half, done, half).collection.threads).toEqual({});
+  });
+  it("caps the merged thread map in recency order when two windows overflow it", async () => {
+    const { mergeStats, EMPTY_STATS } = await freshStats();
+    const ids = (n: number, from: number) => Array.from({ length: n }, (_, i) => `t${i + from}`);
+    const ones = (keys: string[]) => Object.fromEntries(keys.map((k) => [k, 1]));
+    const base = structuredClone(EMPTY_STATS);
+    base.collection.unlocked = { "mission-control": 1 };
+    const stored = structuredClone(base), local = structuredClone(base);
+    stored.collection.threads = { ...ones(ids(9, 1)), t1: 4 };
+    local.collection.threads = ones(ids(8, 10));
+    const merged = mergeStats(stored, local, base).collection.threads;
+    expect(Object.keys(merged)).toEqual(["t1", ...ids(15, 3)]);
+    expect(merged.t1).toBe(4);
+    // A thread with new replies moves to the end; unchanged ones stay put.
+    const again = structuredClone(base);
+    again.collection.threads = { ...merged };
+    const next = structuredClone(again);
+    next.collection.threads.t3 = 2;
+    expect(Object.keys(mergeStats(again, next, again).collection.threads)).toEqual(["t1", ...ids(14, 4), "t3"]);
+  });
+  it("loads with an empty thread map when both badges are unlocked, keeping every unlock", async () => {
+    const threads = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`thr_${i}`, 2]));
+    win.data.set(STATS_KEY, JSON.stringify({
+      unlocked: { "long-thread": 50 },
+      collection: { version: 1, unlocked: { "mission-control": 40, "hello-copilot": 30 }, threads },
+    }));
+    const stats = await freshStats();
+    const loaded = stats.getPowerStats();
+    expect(loaded.collection.threads).toEqual({});
+    expect(loaded.collection.unlocked).toMatchObject({ "mission-control": 40, "hello-copilot": 30, "long-thread": 50 });
+  });
 
+  it("stores an empty thread map once both badges unlock and keeps it empty", async () => {
+    const stats = await freshStats();
+    let n = 0;
+    const reply = async (thread: string) => {
+      const ev = { now: ++n, wall: Date.now(), editor: "one", thread, turn: `r${n}`, theme: "neon" as const,
+        quiet: false, silent: false };
+      stats.recordAchievementEvent({ ...ev, type: "start" });
+      stats.recordAchievementEvent({ ...ev, type: "complete", status: "completed", fresh: true, words: 20 });
+      await stats.flushPowerStats();
+      return JSON.parse(win.data.get(STATS_KEY)!).collection;
+    };
+    for (const t of ["thr_a", "thr_b"]) await reply(t);
+    for (let i = 0; i < 9; i++) await reply("thr_c");
+    const stored = await reply("thr_c");
+    expect(stored.unlocked).toHaveProperty("mission-control");
+    expect(stored.unlocked).toHaveProperty("long-thread");
+    expect(stored.threads).toEqual({});
+    for (const t of ["thr_d", "thr_e", "thr_f"]) expect((await reply(t)).threads).toEqual({});
+  });
+  it("rewrites a legacy thread map as empty on the first save when both badges are unlocked", async () => {
+    const threads = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [`thr_${i}`, 2]));
+    win.data.set(STATS_KEY, JSON.stringify({
+      unlocked: { "mission-control": 40, "long-thread": 50 },
+      collection: { version: 1, unlocked: { "mission-control": 40, "long-thread": 50 }, threads },
+    }));
+    const stats = await freshStats();
+    stats.recordStats((s) => ({ ...s, chars: s.chars + 1 }));
+    await stats.flushPowerStats();
+    const saved = JSON.parse(win.data.get(STATS_KEY)!);
+    expect(saved.collection.threads).toEqual({});
+    expect(saved.collection.unlocked).toMatchObject({ "mission-control": 40, "long-thread": 50 });
+  });
   it("preserves reducer activity after repeated flushes and remote adoption", async () => {
     const stats = await freshStats();
     const event = (n: number) => stats.recordAchievementEvent({ type: "edit", now: n, wall: Date.now(),
@@ -274,6 +354,66 @@ describe("power-stats", () => {
     window.localStorage.setItem = setItem;
     await stats.flushPowerStats();
     expect(JSON.parse(win.data.get(STATS_KEY)!).chars).toBe(0);
+  });
+
+  it("Doomsday Device plus four catalog secrets unlocks Here Be Dragons on the next event, once", async () => {
+    const secrets = ["doomsday", "dont-panic", "no-spoon", "plot-twist", "lucky-seven"];
+    win.data.set(STATS_KEY, JSON.stringify({ unlocked: Object.fromEntries(secrets.map((id) => [id, 1])) }));
+    const stats = await freshStats();
+    const { availableTitles } = await import("../../lib/achievement-presentation");
+    expect(stats.hiddenUnlockedIds(stats.getPowerStats().unlocked).sort()).toEqual([...secrets].sort());
+    const handler = vi.fn();
+    stats.setUnlockHandler(handler);
+    const tick = (now: number) => stats.recordAchievementEvent({ type: "tick", now, wall: Date.now(),
+      theme: "neon", editor: "one", thread: null, quiet: false, silent: false });
+    tick(1);
+    await stats.flushPowerStats();
+    expect(stats.getPowerStats().unlocked["here-dragons"]).toBe(Date.now());
+    expect(JSON.parse(win.data.get(STATS_KEY)!).unlocked["here-dragons"]).toBe(Date.now());
+    expect(availableTitles(stats.getPowerStats())).toContain("Secret Cartographer");
+    expect(handler.mock.calls.map(([a]) => a.id)).toEqual(["here-dragons"]);
+    tick(2);
+    await stats.flushPowerStats();
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-checks Here Be Dragons when Doomsday Device unlocks from stats", async () => {
+    // Bombardier (paste tier 5) is already earned, so only the hidden badges are new.
+    const unlocked0 = ["dont-panic", "no-spoon", "plot-twist", "lucky-seven", "bombardier"];
+    win.data.set(STATS_KEY, JSON.stringify({ bestPasteTier: 5,
+      unlocked: Object.fromEntries(unlocked0.map((id) => [id, 1])) }));
+    const stats = await freshStats();
+    const handler = vi.fn();
+    stats.setUnlockHandler(handler);
+    const listener = vi.fn();
+    stats.subscribePowerStats(listener);
+    stats.recordStats((s) => ({ ...s, bestPasteTier: 8 }));
+    vi.advanceTimersByTime(2000);
+    const unlocked = stats.getPowerStats().unlocked;
+    expect(unlocked.doomsday).toBeTruthy();
+    expect(unlocked["here-dragons"]).toBeTruthy();
+    expect(stats.getCollection().saved.unlocked["here-dragons"]).toBe(unlocked["here-dragons"]);
+    expect(stats.getCollection().session.discoveries).toEqual(["doomsday", "here-dragons"]);
+    expect(listener).toHaveBeenCalled();
+    expect(handler.mock.calls.map(([a]) => a.id)).toEqual(["doomsday", "here-dragons"]);
+    stats.recordStats((s) => ({ ...s, bestPasteTier: 9 }));
+    vi.advanceTimersByTime(2000);
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not toast Here Be Dragons when another window already stored it", async () => {
+    const secrets = ["dont-panic", "no-spoon", "plot-twist", "lucky-seven"];
+    win.data.set(STATS_KEY, JSON.stringify({ unlocked: Object.fromEntries(secrets.map((id) => [id, 1])) }));
+    const stats = await freshStats();
+    const handler = vi.fn();
+    stats.setUnlockHandler(handler);
+    const remote = JSON.parse(win.data.get(STATS_KEY) ?? JSON.stringify({ unlocked: {} }));
+    remote.unlocked = { ...remote.unlocked, ...Object.fromEntries(secrets.map((id) => [id, 1])), doomsday: 5, "here-dragons": 5 };
+    win.data.set(STATS_KEY, JSON.stringify(remote));
+    stats.recordStats((s) => ({ ...s, bestPasteTier: 8 }));
+    vi.advanceTimersByTime(2000);
+    expect(stats.getPowerStats().unlocked["here-dragons"]).toBe(5);
+    expect(handler.mock.calls.map(([a]) => a.id)).toEqual(["bombardier"]);
   });
 
 });
